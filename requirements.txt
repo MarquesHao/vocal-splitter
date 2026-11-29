@@ -1,0 +1,5 @@
+demucs>=4.0
+numpy
+fastapi
+uvicorn[standard]
+python-multipart

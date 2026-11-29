@@ -1,0 +1,5 @@
+#!/bin/bash
+# 简单启动脚本：读 .env 后启动服务。常驻运行更推荐用 systemd（见 vocal-splitter.service.example）
+cd "$(dirname "$0")"
+set -a; [ -f .env ] && source .env; set +a
+exec ./venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 18765

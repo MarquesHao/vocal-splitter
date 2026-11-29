@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+data/
+*.log
+.env
+# 模型权重不进仓库（许可证原因，见 THIRD_PARTY_NOTICES.md）
+*.th
+*.safetensors
+*.onnx

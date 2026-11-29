@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>人声分离工具</title>
+<style>
+  :root{
+    --bg:#0B0E14;--bg-soft:#0F131C;--card:#151B26;--card-hover:#1A2130;
+    --border:#263041;--border-strong:#3A4763;
+    --primary:#7C5CFF;--primary-hover:#907BFF;--primary-active:#6A4DEE;--primary-soft:rgba(124,92,255,.12);
+    --accent:#38BDF8;--text-1:#F3F5F9;--text-2:#A7B0C0;--text-3:#6E7789;
+    --success:#34D399;--success-soft:rgba(52,211,153,.12);
+    --danger:#F87171;--danger-soft:rgba(248,113,113,.12);
+    --radius-sm:10px;--radius-md:12px;--radius-lg:16px;--radius-pill:999px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text-1);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;
+    font-size:15px;line-height:1.7}
+  .glow{position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(600px 300px at 50% -60px,rgba(124,92,255,.16),transparent 70%)}
+  .container{max-width:840px;margin:0 auto;padding:48px 24px 64px;position:relative}
+  header{text-align:center;margin-bottom:40px}
+  h1{font-size:30px;font-weight:700;letter-spacing:.02em;margin:0 0 8px}
+  .subtitle{color:var(--text-2);font-size:15px;margin:0}
+  .stage{background:var(--card);border:1px solid var(--border);border-radius:var(--radius-lg);padding:32px;margin-bottom:24px}
+  .drop{border:1.5px dashed var(--border);border-radius:var(--radius-lg);padding:40px 20px;text-align:center;cursor:pointer;transition:all .15s ease}
+  .drop:hover{border-color:var(--border-strong)}
+  .drop.over{border-color:var(--primary);background:var(--primary-soft);box-shadow:0 0 0 4px var(--primary-soft)}
+  .drop .icon{width:56px;height:56px;margin:0 auto 14px;border-radius:50%;background:var(--primary-soft);
+    display:flex;align-items:center;justify-content:center;font-size:26px}
+  .drop .main-text{font-size:16px;font-weight:500}
+  .drop .main-text a{color:var(--primary);text-decoration:none}
+  .drop .hint{color:var(--text-3);font-size:13px;margin-top:6px}
+  .filebar{display:none;align-items:center;gap:12px;background:var(--bg-soft);border:1px solid var(--border);
+    border-radius:var(--radius-md);padding:12px 16px;margin-top:16px;text-align:left}
+  .filebar .fi{font-size:20px}
+  .filebar .fn{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+  .filebar .fs{color:var(--text-3);font-size:13px;font-variant-numeric:tabular-nums}
+  .link-btn{background:none;border:0;color:var(--primary);cursor:pointer;font-size:14px;padding:6px 10px;border-radius:8px}
+  .link-btn:hover{background:var(--primary-soft)}
+  .actions{margin-top:20px;text-align:center}
+  .btn{background:var(--primary);color:#fff;border:0;border-radius:var(--radius-sm);
+    padding:11px 28px;font-size:15px;font-weight:500;cursor:pointer;transition:all .15s ease}
+  .btn:hover:not(:disabled){background:var(--primary-hover);transform:translateY(-1px)}
+  .btn:active:not(:disabled){background:var(--primary-active);transform:translateY(0)}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .btn-danger{background:transparent;color:var(--danger);border:1px solid var(--danger)}
+  .btn-danger:hover:not(:disabled){background:var(--danger-soft);transform:none}
+  .prog{display:none;margin-top:22px}
+  .prog .bar{height:6px;border-radius:var(--radius-pill);background:var(--border);overflow:hidden;position:relative}
+  .prog .fill{position:absolute;top:0;left:0;height:100%;width:40%;border-radius:var(--radius-pill);
+    background:linear-gradient(90deg,var(--primary),var(--accent));animation:slide 1.2s ease-in-out infinite}
+  @keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(350%)}}
+  .prog .ptext{color:var(--text-2);font-size:14px;margin-top:12px;text-align:center}
+  .wave{display:none;justify-content:center;align-items:center;gap:4px;height:44px;margin-top:20px}
+  .wave i{width:4px;height:44px;border-radius:2px;background:linear-gradient(180deg,var(--primary),var(--accent));
+    animation:eq 1s ease-in-out infinite;transform-origin:center}
+  .wave i:nth-child(1){animation-delay:0s}.wave i:nth-child(2){animation-delay:.08s}
+  .wave i:nth-child(3){animation-delay:.16s}.wave i:nth-child(4){animation-delay:.24s}
+  .wave i:nth-child(5){animation-delay:.32s}.wave i:nth-child(6){animation-delay:.4s}
+  .wave i:nth-child(7){animation-delay:.48s}
+  @keyframes eq{0%,100%{transform:scaleY(.3)}50%{transform:scaleY(1)}}
+  .alert{display:none;border-radius:var(--radius-md);padding:14px 16px;margin-top:20px;font-size:14px;text-align:left}
+  .alert.ok{display:block;background:var(--success-soft);color:var(--success)}
+  .alert.err{display:block;background:var(--danger-soft);color:var(--danger)}
+  .tracks{display:none;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+  .tracks.show{display:grid}
+  .track-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius-lg);padding:20px;transition:all .15s ease}
+  .track-card:hover{background:var(--card-hover)}
+  .track-card .tag{font-size:13px;color:var(--text-2)}
+  .track-card h3{margin:2px 0 4px;font-size:17px;font-weight:600}
+  .track-card .desc{font-size:13px;color:var(--text-3);margin:0 0 12px}
+  .track-card audio{width:100%;margin:4px 0 12px}
+  .dl-row{display:flex;gap:10px;flex-wrap:wrap}
+  .dl-row a{flex:1;text-align:center;background:var(--primary);color:#fff;text-decoration:none;
+    border-radius:var(--radius-sm);padding:9px 10px;font-size:14px;font-weight:500}
+  .dl-row a.wav{background:transparent;border:1px solid var(--border-strong);color:var(--text-1)}
+  .again{text-align:center;margin-top:24px}
+  .foot{color:var(--text-3);font-size:12px;text-align:center;margin-top:16px}
+  .hist-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius-lg);padding:16px 20px;margin-bottom:14px}
+  .hist-card .hn{font-weight:600;font-size:15px;word-break:break-all}
+  .hist-card .hm{color:var(--text-3);font-size:12px;margin:2px 0 10px}
+  .hist-card audio{width:100%;margin:4px 0 8px}
+  .hist-card .lab{font-size:13px;color:var(--text-2);margin-top:6px}
+  footer{color:var(--text-3);font-size:12px;text-align:center;margin-top:40px}
+  .hidden{display:none!important}
+  @media (prefers-reduced-motion: reduce){*{animation:none!important}}
+  @media (max-width:767px){
+    .container{padding:32px 16px 48px}
+    h1{font-size:24px}.subtitle{font-size:14px}
+    .stage{padding:20px}
+    .tracks{grid-template-columns:1fr}
+    .track-card{padding:16px}
+    .actions .btn{width:100%}
+  }
+</style>
+</head>
+<body>
+<div class="glow"></div>
+<div class="container">
+  <header>
+    <h1>人声分离工具</h1>
+    <p class="subtitle">上传一首歌，AI 拆出纯人声和伴奏两条音轨，在线试听、随下随走。</p>
+  </header>
+
+  <section class="stage">
+    <div class="drop" id="drop">
+      <div class="icon">🎵</div>
+      <div class="main-text" id="dropText">拖拽音频文件到此处，或 <a href="javascript:void(0)">点击选择文件</a></div>
+      <div class="hint">支持 MP3 / WAV / M4A / FLAC / OGG，单文件不超过 40 MB</div>
+    </div>
+    <input type="file" id="file" accept=".mp3,.wav,.m4a,.flac,.ogg,.aac,audio/*" class="hidden">
+    <div class="filebar" id="filebar">
+      <span class="fi">🎧</span>
+      <span class="fn" id="fname"></span>
+      <span class="fs" id="fsize"></span>
+      <button class="link-btn" id="reselect">重新选择</button>
+    </div>
+    <div class="actions" id="actions"><button class="btn" id="go" disabled>开始分离</button></div>
+    <div class="wave" id="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="prog" id="prog">
+      <div class="bar"><div class="fill"></div></div>
+      <div class="ptext" id="ptext"></div>
+    </div>
+    <div class="alert" id="alert"></div>
+  </section>
+
+  <section class="tracks" id="tracks">
+    <div class="track-card">
+      <div class="tag">音轨一</div>
+      <h3>🎤 纯人声</h3>
+      <p class="desc">仅保留人声，去除全部伴奏</p>
+      <audio id="aVocals" controls preload="none"></audio>
+      <div class="dl-row">
+        <a id="dVocalsMp3" download>下载 MP3</a>
+        <a id="dVocalsWav" class="wav" download>WAV 无损</a>
+      </div>
+    </div>
+    <div class="track-card">
+      <div class="tag">音轨二</div>
+      <h3>🎹 伴奏（去人声）</h3>
+      <p class="desc">去掉人声的伴奏，K 歌就用它</p>
+      <audio id="aAcc" controls preload="none"></audio>
+      <div class="dl-row">
+        <a id="dAccMp3" download>下载 MP3</a>
+        <a id="dAccWav" class="wav" download>WAV 无损</a>
+      </div>
+    </div>
+  </section>
+  <div class="again hidden" id="again"><button class="btn" onclick="location.reload()">再分离一首</button></div>
+  <div class="foot hidden" id="keepNote">结果文件在服务器上保留 2 小时，过期自动删除。</div>
+
+  <section id="history" class="hidden">
+    <h2 style="font-size:18px;font-weight:600;margin:32px 0 6px">最近的分离</h2>
+    <div class="muted" style="color:var(--text-3);font-size:13px;margin-bottom:12px">刷新页面不会丢，结果保留 2 小时。</div>
+    <div id="histList"></div>
+  </section>
+
+  <footer>Demucs AI 分离 · 纯 CPU 处理，一首歌约 1–4 分钟 · 仅供自用</footer>
+</div>
+<script>
+const BASE = location.pathname.replace(/\/?$/, '');
+const $ = id => document.getElementById(id);
+const drop=$('drop'), fileIn=$('file'), go=$('go'), prog=$('prog'), ptext=$('ptext'),
+      wave=$('wave'), alertBox=$('alert'), filebar=$('filebar'), actions=$('actions');
+let picked=null;
+drop.onclick=()=>fileIn.click();
+$('reselect').onclick=e=>{e.stopPropagation();fileIn.click();};
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('over');$('dropText').textContent='松开鼠标，开始上传';};
+drop.ondragleave=()=>{drop.classList.remove('over');resetDropText();};
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');resetDropText();if(e.dataTransfer.files.length)setFile(e.dataTransfer.files[0]);};
+fileIn.onchange=()=>{if(fileIn.files.length)setFile(fileIn.files[0]);};
+function resetDropText(){$('dropText').innerHTML='拖拽音频文件到此处，或 <a href="javascript:void(0)">点击选择文件</a>';}
+function setFile(f){
+  picked=f;
+  $('fname').textContent=f.name;
+  $('fsize').textContent=(f.size/1048576).toFixed(1)+' MB';
+  filebar.style.display='flex';
+  go.disabled=false;
+  alertBox.className='alert'; alertBox.textContent='';
+}
+function showAlert(kind,msg){alertBox.className='alert '+kind;alertBox.textContent=msg;}
+function setBusy(on){
+  prog.style.display=on?'block':'none';
+  wave.style.display=on?'flex':'none';
+  actions.style.display=on?'none':'block';
+  drop.style.pointerEvents=on?'none':'auto';
+}
+function fmtTime(ts){ const d=new Date(ts*1000); return d.getHours().toString().padStart(2,'0')+':'+d.getMinutes().toString().padStart(2,'0'); }
+async function loadHistory(){
+  let data;
+  try{ data=await (await fetch(BASE+'/api/jobs')).json(); }catch(e){ return; }
+  const list=(data.jobs||[]).filter(j=>j.status==='done'||j.status==='error');
+  const sec=$('history'), box=$('histList');
+  if(!list.length){ sec.classList.add('hidden'); return; }
+  sec.classList.remove('hidden'); box.innerHTML='';
+  for(const j of list){
+    const card=document.createElement('div'); card.className='hist-card';
+    if(j.status==='error'){
+      card.innerHTML='<div class="hn">'+j.name+'</div><div class="hm">'+fmtTime(j.created)+' · <span style="color:var(--danger)">失败：'+(j.error||'')+'</span></div>';
+    } else {
+      card.innerHTML='<div class="hn">'+j.name+'</div><div class="hm">'+fmtTime(j.created)+' · 用时 '+(j.elapsed??'?')+' 秒</div>'
+        +'<div class="lab">🎤 纯人声</div><audio controls preload="none" src="'+BASE+'/api/file/'+j.job_id+'/vocals.mp3"></audio>'
+        +'<div class="lab">🎹 伴奏</div><audio controls preload="none" src="'+BASE+'/api/file/'+j.job_id+'/no_vocals.mp3"></audio>'
+        +'<div class="dl-row"><a href="'+BASE+'/api/file/'+j.job_id+'/vocals.mp3?dl=1" download>人声 MP3</a>'
+        +'<a href="'+BASE+'/api/file/'+j.job_id+'/no_vocals.mp3?dl=1" download>伴奏 MP3</a>'
+        +'<a class="wav" href="'+BASE+'/api/file/'+j.job_id+'/vocals.wav?dl=1" download>人声 WAV</a>'
+        +'<a class="wav" href="'+BASE+'/api/file/'+j.job_id+'/no_vocals.wav?dl=1" download>伴奏 WAV</a></div>';
+    }
+    box.appendChild(card);
+  }
+}
+loadHistory();
+go.onclick=async()=>{
+  if(!picked)return;
+  setBusy(true); showAlert('',''); ptext.textContent='上传中，请稍候…';
+  const fd=new FormData(); fd.append('file',picked);
+  let job;
+  try{
+    const r=await fetch(BASE+'/api/upload',{method:'POST',body:fd});
+    job=await r.json();
+    if(!r.ok) throw new Error(job.detail||'上传失败');
+  }catch(e){ setBusy(false); showAlert('err','❌ 分离失败：'+e.message+'。可以点「开始分离」重试。'); return; }
+  const t0=Date.now();
+  const timer=setInterval(async()=>{
+    const sec=Math.round((Date.now()-t0)/1000);
+    let s;
+    try{ const rr=await fetch(BASE+'/api/status/'+job.job_id); if(!rr.ok) throw new Error('gone'); s=await rr.json(); }
+    catch(e){ if(e.message==='gone'){ clearInterval(timer); setBusy(false); showAlert('err','这个任务已经不在了（可能已过期），请重新上传。'); loadHistory(); } return; }
+    if(s.status==='queued') ptext.textContent='排队中，前面还有任务…（已等 '+sec+' 秒）';
+    else if(s.status==='processing') ptext.textContent='AI 正在分离人声与伴奏… 已用 '+sec+' 秒'+(s.estimate?'，预计约 '+s.estimate+' 秒':'');
+    else if(s.status==='done'){
+      clearInterval(timer); setBusy(false);
+      showAlert('ok','✅ 分离完成！实际用时 '+s.elapsed+' 秒，可在线试听或下载两条音轨。');
+      $('aVocals').src=BASE+'/api/file/'+job.job_id+'/vocals.mp3';
+      $('aAcc').src=BASE+'/api/file/'+job.job_id+'/no_vocals.mp3';
+      $('dVocalsMp3').href=BASE+'/api/file/'+job.job_id+'/vocals.mp3?dl=1';
+      $('dVocalsWav').href=BASE+'/api/file/'+job.job_id+'/vocals.wav?dl=1';
+      $('dAccMp3').href=BASE+'/api/file/'+job.job_id+'/no_vocals.mp3?dl=1';
+      $('dAccWav').href=BASE+'/api/file/'+job.job_id+'/no_vocals.wav?dl=1';
+      $('tracks').classList.add('show');
+      $('again').classList.remove('hidden');
+      $('keepNote').classList.remove('hidden');
+      $('tracks').scrollIntoView({behavior:'smooth',block:'start'});
+      loadHistory();
+    } else if(s.status==='error'){
+      clearInterval(timer); setBusy(false);
+      showAlert('err','❌ 分离失败：'+(s.error||'未知错误')+'。可以点「开始分离」重试。');
+      loadHistory();
+    }
+  },3000);
+};
+</script>
+</body>
+</html>
