@@ -40,6 +40,18 @@
   .filebar .fs{color:var(--text-3);font-size:13px;font-variant-numeric:tabular-nums}
   .link-btn{background:none;border:0;color:var(--primary);cursor:pointer;font-size:14px;padding:6px 10px;border-radius:8px}
   .link-btn:hover{background:var(--primary-soft)}
+  .models{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px}
+  .model-card{border:1.5px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;cursor:pointer;text-align:left;transition:all .15s ease;background:var(--bg-soft)}
+  .model-card:hover{border-color:var(--border-strong)}
+  .model-card.sel{border-color:var(--primary);background:var(--primary-soft);box-shadow:0 0 0 3px var(--primary-soft)}
+  .model-card .mc-head{display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;margin-bottom:6px}
+  .model-card .dot{width:10px;height:10px;border-radius:50%;border:2px solid var(--border-strong);flex:none}
+  .model-card.sel .dot{border-color:var(--primary);background:var(--primary)}
+  .model-card .mc-line{font-size:13px;color:var(--text-2);line-height:1.6}
+  .model-card .mc-line b{font-weight:600}
+  .model-card .pro b{color:var(--success)}
+  .model-card .con b{color:var(--danger)}
+  .mtag{display:inline-block;font-size:11px;color:var(--accent);border:1px solid var(--border-strong);border-radius:var(--radius-pill);padding:0 8px;margin-left:8px;vertical-align:1px}
   .actions{margin-top:20px;text-align:center}
   .btn{background:var(--primary);color:#fff;border:0;border-radius:var(--radius-sm);
     padding:11px 28px;font-size:15px;font-weight:500;cursor:pointer;transition:all .15s ease}
@@ -92,6 +104,7 @@
     h1{font-size:24px}.subtitle{font-size:14px}
     .stage{padding:20px}
     .tracks{grid-template-columns:1fr}
+    .models{grid-template-columns:1fr}
     .track-card{padding:16px}
     .actions .btn{width:100%}
   }
@@ -117,6 +130,18 @@
       <span class="fn" id="fname"></span>
       <span class="fs" id="fsize"></span>
       <button class="link-btn" id="reselect">重新选择</button>
+    </div>
+    <div class="models" id="models">
+      <div class="model-card sel" data-model="demucs">
+        <div class="mc-head"><span class="dot"></span>快速 · Demucs</div>
+        <div class="mc-line pro"><b>优点：</b>速度快，一首歌约 1–3 分钟；质量稳定，日常用足够。</div>
+        <div class="mc-line con"><b>缺点：</b>伴奏串音略多，人声边缘偶有残留。</div>
+      </div>
+      <div class="model-card" data-model="roformer">
+        <div class="mc-head"><span class="dot"></span>高质量 · Mel-Band RoFormer</div>
+        <div class="mc-line pro"><b>优点：</b>人声更干净，串音更少，细节保留更好。</div>
+        <div class="mc-line con"><b>缺点：</b>慢很多，一首 3 分钟的歌约 14 分钟，要多等。</div>
+      </div>
     </div>
     <div class="actions" id="actions"><button class="btn" id="go" disabled>开始分离</button></div>
     <div class="wave" id="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
@@ -158,7 +183,7 @@
     <div id="histList"></div>
   </section>
 
-  <footer>Demucs AI 分离 · 纯 CPU 处理，一首歌约 1–4 分钟 · 仅供自用</footer>
+  <footer>AI 分离（Demucs / Mel-Band RoFormer 双模型可选）· 纯 CPU 处理 · 仅供自用</footer>
 </div>
 <script>
 const BASE = location.pathname.replace(/\/?$/, '');
@@ -166,6 +191,14 @@ const $ = id => document.getElementById(id);
 const drop=$('drop'), fileIn=$('file'), go=$('go'), prog=$('prog'), ptext=$('ptext'),
       wave=$('wave'), alertBox=$('alert'), filebar=$('filebar'), actions=$('actions');
 let picked=null;
+let selectedModel='demucs';
+const MODEL_LABEL={demucs:'快速 · Demucs',roformer:'高质量 · RoFormer'};
+document.querySelectorAll('.model-card').forEach(c=>{
+  c.onclick=()=>{
+    document.querySelectorAll('.model-card').forEach(x=>x.classList.remove('sel'));
+    c.classList.add('sel'); selectedModel=c.dataset.model;
+  };
+});
 drop.onclick=()=>fileIn.click();
 $('reselect').onclick=e=>{e.stopPropagation();fileIn.click();};
 drop.ondragover=e=>{e.preventDefault();drop.classList.add('over');$('dropText').textContent='松开鼠标，开始上传';};
@@ -187,6 +220,8 @@ function setBusy(on){
   wave.style.display=on?'flex':'none';
   actions.style.display=on?'none':'block';
   drop.style.pointerEvents=on?'none':'auto';
+  $('models').style.pointerEvents=on?'none':'auto';
+  $('models').style.opacity=on?'.55':'1';
 }
 function fmtTime(ts){ const d=new Date(ts*1000); return d.getHours().toString().padStart(2,'0')+':'+d.getMinutes().toString().padStart(2,'0'); }
 async function loadHistory(){
@@ -198,10 +233,11 @@ async function loadHistory(){
   sec.classList.remove('hidden'); box.innerHTML='';
   for(const j of list){
     const card=document.createElement('div'); card.className='hist-card';
+    const mtag='<span class="mtag">'+(MODEL_LABEL[j.model]||MODEL_LABEL.demucs)+'</span>';
     if(j.status==='error'){
-      card.innerHTML='<div class="hn">'+j.name+'</div><div class="hm">'+fmtTime(j.created)+' · <span style="color:var(--danger)">失败：'+(j.error||'')+'</span></div>';
+      card.innerHTML='<div class="hn">'+j.name+mtag+'</div><div class="hm">'+fmtTime(j.created)+' · <span style="color:var(--danger)">失败：'+(j.error||'')+'</span></div>';
     } else {
-      card.innerHTML='<div class="hn">'+j.name+'</div><div class="hm">'+fmtTime(j.created)+' · 用时 '+(j.elapsed??'?')+' 秒</div>'
+      card.innerHTML='<div class="hn">'+j.name+mtag+'</div><div class="hm">'+fmtTime(j.created)+' · 用时 '+(j.elapsed??'?')+' 秒</div>'
         +'<div class="lab">🎤 纯人声</div><audio controls preload="none" src="'+BASE+'/api/file/'+j.job_id+'/vocals.mp3"></audio>'
         +'<div class="lab">🎹 伴奏</div><audio controls preload="none" src="'+BASE+'/api/file/'+j.job_id+'/no_vocals.mp3"></audio>'
         +'<div class="dl-row"><a href="'+BASE+'/api/file/'+j.job_id+'/vocals.mp3?dl=1" download>人声 MP3</a>'
@@ -216,7 +252,7 @@ loadHistory();
 go.onclick=async()=>{
   if(!picked)return;
   setBusy(true); showAlert('',''); ptext.textContent='上传中，请稍候…';
-  const fd=new FormData(); fd.append('file',picked);
+  const fd=new FormData(); fd.append('file',picked); fd.append('model',selectedModel);
   let job;
   try{
     const r=await fetch(BASE+'/api/upload',{method:'POST',body:fd});
@@ -230,7 +266,7 @@ go.onclick=async()=>{
     try{ const rr=await fetch(BASE+'/api/status/'+job.job_id); if(!rr.ok) throw new Error('gone'); s=await rr.json(); }
     catch(e){ if(e.message==='gone'){ clearInterval(timer); setBusy(false); showAlert('err','这个任务已经不在了（可能已过期），请重新上传。'); loadHistory(); } return; }
     if(s.status==='queued') ptext.textContent='排队中，前面还有任务…（已等 '+sec+' 秒）';
-    else if(s.status==='processing') ptext.textContent='AI 正在分离人声与伴奏… 已用 '+sec+' 秒'+(s.estimate?'，预计约 '+s.estimate+' 秒':'');
+    else if(s.status==='processing') ptext.textContent='AI 正在分离人声与伴奏（'+(MODEL_LABEL[s.model]||MODEL_LABEL.demucs)+'）… 已用 '+sec+' 秒'+(s.estimate?'，预计约 '+s.estimate+' 秒':'');
     else if(s.status==='done'){
       clearInterval(timer); setBusy(false);
       showAlert('ok','✅ 分离完成！实际用时 '+s.elapsed+' 秒，可在线试听或下载两条音轨。');

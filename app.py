@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """人声分离工具 - 单文件 FastAPI 服务
-上传歌曲 -> Demucs (htdemucs, --two-stems=vocals) -> 人声轨 + 伴奏轨，可试听/下载。
+上传歌曲 -> 选模型分离 -> 人声轨 + 伴奏轨，可试听/下载。
+模型二选一：demucs（Demucs htdemucs，快）/ roformer（Mel-Band RoFormer，质量高但慢，
+走 roformer/ 下的独立 venv 子进程，不污染生产 venv）。
 访问保护：全部路由挂在随机令牌路径 /<TOKEN>/ 下，令牌从环境变量 VS_TOKEN 读。
-任务串行队列，自用场景足够。
+任务串行队列（两种模型共用），自用场景足够。
 """
 import json
 import os
@@ -14,7 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Request
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 
 BASE = Path(__file__).resolve().parent
@@ -28,6 +30,16 @@ TOKEN = os.environ.get("VS_TOKEN", "")
 if not TOKEN:
     raise RuntimeError("VS_TOKEN not set")
 VENV_PY = os.environ.get("VS_PYTHON", str(BASE.parent / "venv" / "bin" / "python"))
+
+# ---- 模型配置 ----
+MODELS = ("demucs", "roformer")
+# RoFormer 正式落位：独立 venv + 权重 + 子进程入口，都在 BASE/roformer/ 下
+ROFORMER_DIR = BASE / "roformer"
+ROFORMER_PY = str(ROFORMER_DIR / "venv" / "bin" / "python")
+ROFORMER_RUNNER = str(ROFORMER_DIR / "runner.py")
+ROFORMER_MODEL_DIR = str(ROFORMER_DIR / "models")
+# 预估公式（实测标定）：demucs 时长×0.65+15；roformer 时长×4.5+10
+ESTIMATE_FACTOR = {"demucs": (0.65, 15), "roformer": (4.5, 10)}
 
 MAX_BYTES = 40 * 1024 * 1024  # 40MB
 MAX_ACTIVE = 4          # 排队+处理中最多 4 个任务，超了直接拒绝
@@ -116,6 +128,9 @@ def probe_duration(path: Path) -> float:
 
 def run_job(job_id: str, src: Path):
     job = jobs[job_id]
+    model = job.get("model", "demucs")
+    if model not in MODELS:
+        model = "demucs"
     with queue_lock:
         job["status"] = "processing"
         job["started"] = time.time()
@@ -125,21 +140,45 @@ def run_job(job_id: str, src: Path):
         env = dict(os.environ)
         env["HF_ENDPOINT"] = "https://hf-mirror.com"
         try:
-            proc = subprocess.run(
-                [VENV_PY, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
-                 "-o", str(outdir), str(src)],
-                capture_output=True, text=True, timeout=1800, env=env)
-            if proc.returncode in (-15, -9):
-                job["status"] = "queued"  # 被重启打断，不算失败，重启后自动续跑
-                return
-            if proc.returncode != 0:
-                job["status"] = "error"
-                job["error"] = (proc.stderr or "分离失败")[-500:]
-                return
-            stem_dir = outdir / "htdemucs" / src.stem
-            vocals_wav = stem_dir / "vocals.wav"
-            accomp_wav = stem_dir / "no_vocals.wav"
-            if not vocals_wav.exists() or not accomp_wav.exists():
+            if model == "roformer":
+                # RoFormer 走独立 venv 子进程（nice 低优先级），输出 wav 直接落 outdir
+                dur = job.get("duration") or 0
+                timeout = int(dur * 6 + 600) if dur else 7200
+                proc = subprocess.run(
+                    ["nice", "-n", "10", ROFORMER_PY, ROFORMER_RUNNER,
+                     str(src), str(outdir), ROFORMER_MODEL_DIR],
+                    capture_output=True, text=True, timeout=timeout, env=env)
+                if proc.returncode in (-15, -9):
+                    job["status"] = "queued"  # 被重启打断，不算失败，重启后自动续跑
+                    return
+                if proc.returncode != 0:
+                    job["status"] = "error"
+                    job["error"] = (proc.stderr or "分离失败")[-500:]
+                    return
+                vocals_wav = accomp_wav = None
+                for p in sorted(outdir.glob("*.wav")):
+                    low = p.name.lower()
+                    if "(vocals)" in low:
+                        vocals_wav = p
+                    elif "(other)" in low or "(instrumental)" in low:
+                        accomp_wav = p
+            else:
+                proc = subprocess.run(
+                    [VENV_PY, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
+                     "-o", str(outdir), str(src)],
+                    capture_output=True, text=True, timeout=1800, env=env)
+                if proc.returncode in (-15, -9):
+                    job["status"] = "queued"  # 被重启打断，不算失败，重启后自动续跑
+                    return
+                if proc.returncode != 0:
+                    job["status"] = "error"
+                    job["error"] = (proc.stderr or "分离失败")[-500:]
+                    return
+                stem_dir = outdir / "htdemucs" / src.stem
+                vocals_wav = stem_dir / "vocals.wav"
+                accomp_wav = stem_dir / "no_vocals.wav"
+            if (not vocals_wav or not accomp_wav
+                    or not vocals_wav.exists() or not accomp_wav.exists()):
                 job["status"] = "error"
                 job["error"] = "分离完成但没找到输出文件"
                 return
@@ -151,12 +190,15 @@ def run_job(job_id: str, src: Path):
                      str(outdir / f"{name}.mp3")],
                     check=True, timeout=600)
                 shutil.copy(wav, outdir / f"{name}.wav")
+                # RoFormer 的原始长名 wav 就在 outdir 里，归一后删掉省空间
+                if wav.parent == outdir and wav.name != f"{name}.wav":
+                    wav.unlink(missing_ok=True)
             job["status"] = "done"
             job["finished"] = time.time()
             job["elapsed"] = round(job["finished"] - job["started"], 1)
         except subprocess.TimeoutExpired:
             job["status"] = "error"
-            job["error"] = "处理超时（超过 30 分钟）"
+            job["error"] = "处理超时，请换快速模型或换一首短一点的歌重试"
         except Exception as e:  # noqa: BLE001
             job["status"] = "error"
             job["error"] = str(e)[:500]
@@ -209,6 +251,18 @@ PAGE = r"""
   .filebar .fs{color:var(--text-3);font-size:13px;font-variant-numeric:tabular-nums}
   .link-btn{background:none;border:0;color:var(--primary);cursor:pointer;font-size:14px;padding:6px 10px;border-radius:8px}
   .link-btn:hover{background:var(--primary-soft)}
+  .models{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px}
+  .model-card{border:1.5px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;cursor:pointer;text-align:left;transition:all .15s ease;background:var(--bg-soft)}
+  .model-card:hover{border-color:var(--border-strong)}
+  .model-card.sel{border-color:var(--primary);background:var(--primary-soft);box-shadow:0 0 0 3px var(--primary-soft)}
+  .model-card .mc-head{display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;margin-bottom:6px}
+  .model-card .dot{width:10px;height:10px;border-radius:50%;border:2px solid var(--border-strong);flex:none}
+  .model-card.sel .dot{border-color:var(--primary);background:var(--primary)}
+  .model-card .mc-line{font-size:13px;color:var(--text-2);line-height:1.6}
+  .model-card .mc-line b{font-weight:600}
+  .model-card .pro b{color:var(--success)}
+  .model-card .con b{color:var(--danger)}
+  .mtag{display:inline-block;font-size:11px;color:var(--accent);border:1px solid var(--border-strong);border-radius:var(--radius-pill);padding:0 8px;margin-left:8px;vertical-align:1px}
   .actions{margin-top:20px;text-align:center}
   .btn{background:var(--primary);color:#fff;border:0;border-radius:var(--radius-sm);
     padding:11px 28px;font-size:15px;font-weight:500;cursor:pointer;transition:all .15s ease}
@@ -261,6 +315,7 @@ PAGE = r"""
     h1{font-size:24px}.subtitle{font-size:14px}
     .stage{padding:20px}
     .tracks{grid-template-columns:1fr}
+    .models{grid-template-columns:1fr}
     .track-card{padding:16px}
     .actions .btn{width:100%}
   }
@@ -286,6 +341,18 @@ PAGE = r"""
       <span class="fn" id="fname"></span>
       <span class="fs" id="fsize"></span>
       <button class="link-btn" id="reselect">重新选择</button>
+    </div>
+    <div class="models" id="models">
+      <div class="model-card sel" data-model="demucs">
+        <div class="mc-head"><span class="dot"></span>快速 · Demucs</div>
+        <div class="mc-line pro"><b>优点：</b>速度快，一首歌约 1–3 分钟；质量稳定，日常用足够。</div>
+        <div class="mc-line con"><b>缺点：</b>伴奏串音略多，人声边缘偶有残留。</div>
+      </div>
+      <div class="model-card" data-model="roformer">
+        <div class="mc-head"><span class="dot"></span>高质量 · Mel-Band RoFormer</div>
+        <div class="mc-line pro"><b>优点：</b>人声更干净，串音更少，细节保留更好。</div>
+        <div class="mc-line con"><b>缺点：</b>慢很多，一首 3 分钟的歌约 14 分钟，要多等。</div>
+      </div>
     </div>
     <div class="actions" id="actions"><button class="btn" id="go" disabled>开始分离</button></div>
     <div class="wave" id="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
@@ -327,7 +394,7 @@ PAGE = r"""
     <div id="histList"></div>
   </section>
 
-  <footer>Demucs AI 分离 · 纯 CPU 处理，一首歌约 1–4 分钟 · 仅供自用</footer>
+  <footer>AI 分离（Demucs / Mel-Band RoFormer 双模型可选）· 纯 CPU 处理 · 仅供自用</footer>
 </div>
 <script>
 const BASE = location.pathname.replace(/\/?$/, '');
@@ -335,6 +402,14 @@ const $ = id => document.getElementById(id);
 const drop=$('drop'), fileIn=$('file'), go=$('go'), prog=$('prog'), ptext=$('ptext'),
       wave=$('wave'), alertBox=$('alert'), filebar=$('filebar'), actions=$('actions');
 let picked=null;
+let selectedModel='demucs';
+const MODEL_LABEL={demucs:'快速 · Demucs',roformer:'高质量 · RoFormer'};
+document.querySelectorAll('.model-card').forEach(c=>{
+  c.onclick=()=>{
+    document.querySelectorAll('.model-card').forEach(x=>x.classList.remove('sel'));
+    c.classList.add('sel'); selectedModel=c.dataset.model;
+  };
+});
 drop.onclick=()=>fileIn.click();
 $('reselect').onclick=e=>{e.stopPropagation();fileIn.click();};
 drop.ondragover=e=>{e.preventDefault();drop.classList.add('over');$('dropText').textContent='松开鼠标，开始上传';};
@@ -356,6 +431,8 @@ function setBusy(on){
   wave.style.display=on?'flex':'none';
   actions.style.display=on?'none':'block';
   drop.style.pointerEvents=on?'none':'auto';
+  $('models').style.pointerEvents=on?'none':'auto';
+  $('models').style.opacity=on?'.55':'1';
 }
 function fmtTime(ts){ const d=new Date(ts*1000); return d.getHours().toString().padStart(2,'0')+':'+d.getMinutes().toString().padStart(2,'0'); }
 async function loadHistory(){
@@ -367,10 +444,11 @@ async function loadHistory(){
   sec.classList.remove('hidden'); box.innerHTML='';
   for(const j of list){
     const card=document.createElement('div'); card.className='hist-card';
+    const mtag='<span class="mtag">'+(MODEL_LABEL[j.model]||MODEL_LABEL.demucs)+'</span>';
     if(j.status==='error'){
-      card.innerHTML='<div class="hn">'+j.name+'</div><div class="hm">'+fmtTime(j.created)+' · <span style="color:var(--danger)">失败：'+(j.error||'')+'</span></div>';
+      card.innerHTML='<div class="hn">'+j.name+mtag+'</div><div class="hm">'+fmtTime(j.created)+' · <span style="color:var(--danger)">失败：'+(j.error||'')+'</span></div>';
     } else {
-      card.innerHTML='<div class="hn">'+j.name+'</div><div class="hm">'+fmtTime(j.created)+' · 用时 '+(j.elapsed??'?')+' 秒</div>'
+      card.innerHTML='<div class="hn">'+j.name+mtag+'</div><div class="hm">'+fmtTime(j.created)+' · 用时 '+(j.elapsed??'?')+' 秒</div>'
         +'<div class="lab">🎤 纯人声</div><audio controls preload="none" src="'+BASE+'/api/file/'+j.job_id+'/vocals.mp3"></audio>'
         +'<div class="lab">🎹 伴奏</div><audio controls preload="none" src="'+BASE+'/api/file/'+j.job_id+'/no_vocals.mp3"></audio>'
         +'<div class="dl-row"><a href="'+BASE+'/api/file/'+j.job_id+'/vocals.mp3?dl=1" download>人声 MP3</a>'
@@ -385,7 +463,7 @@ loadHistory();
 go.onclick=async()=>{
   if(!picked)return;
   setBusy(true); showAlert('',''); ptext.textContent='上传中，请稍候…';
-  const fd=new FormData(); fd.append('file',picked);
+  const fd=new FormData(); fd.append('file',picked); fd.append('model',selectedModel);
   let job;
   try{
     const r=await fetch(BASE+'/api/upload',{method:'POST',body:fd});
@@ -399,7 +477,7 @@ go.onclick=async()=>{
     try{ const rr=await fetch(BASE+'/api/status/'+job.job_id); if(!rr.ok) throw new Error('gone'); s=await rr.json(); }
     catch(e){ if(e.message==='gone'){ clearInterval(timer); setBusy(false); showAlert('err','这个任务已经不在了（可能已过期），请重新上传。'); loadHistory(); } return; }
     if(s.status==='queued') ptext.textContent='排队中，前面还有任务…（已等 '+sec+' 秒）';
-    else if(s.status==='processing') ptext.textContent='AI 正在分离人声与伴奏… 已用 '+sec+' 秒'+(s.estimate?'，预计约 '+s.estimate+' 秒':'');
+    else if(s.status==='processing') ptext.textContent='AI 正在分离人声与伴奏（'+(MODEL_LABEL[s.model]||MODEL_LABEL.demucs)+'）… 已用 '+sec+' 秒'+(s.estimate?'，预计约 '+s.estimate+' 秒':'');
     else if(s.status==='done'){
       clearInterval(timer); setBusy(false);
       showAlert('ok','✅ 分离完成！实际用时 '+s.elapsed+' 秒，可在线试听或下载两条音轨。');
@@ -442,7 +520,10 @@ def index():
 
 
 @app.post(P + "/api/upload")
-async def upload(request: Request, file: UploadFile = File(...)):
+async def upload(request: Request, file: UploadFile = File(...),
+                 model: str = Form("demucs")):
+    if model not in MODELS:
+        model = "demucs"
     now = time.time()
     ip = request.client.host if request.client else "?"
     with jobs_lock:
@@ -470,12 +551,12 @@ async def upload(request: Request, file: UploadFile = File(...)):
                 raise HTTPException(400, "文件超过 40MB")
             f.write(chunk)
     dur = probe_duration(dest)
+    factor, base_sec = ESTIMATE_FACTOR[model]
     with jobs_lock:
         jobs[job_id] = {
             "status": "queued", "created": time.time(), "name": safe_name,
-            "duration": dur, "src": str(dest),
-            # 实测：推理约 0.65×时长 + 模型加载约 12 秒（模型已缓存时）
-            "estimate": int(dur * 0.65 + 15) if dur else None,
+            "duration": dur, "src": str(dest), "model": model,
+            "estimate": int(dur * factor + base_sec) if dur else None,
         }
     save_jobs()
     threading.Thread(target=run_job, args=(job_id, dest), daemon=True).start()
@@ -494,6 +575,7 @@ def list_jobs():
                 "job_id": jid, "name": j.get("name"), "status": j["status"],
                 "created": j["created"], "elapsed": j.get("elapsed"),
                 "estimate": j.get("estimate"), "error": j.get("error"),
+                "model": j.get("model", "demucs"),
             })
     items.sort(key=lambda x: x["created"], reverse=True)
     return {"jobs": items}
@@ -504,7 +586,8 @@ def status(job_id: str):
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(404, "任务不存在或已过期")
-    out = {"status": job["status"], "estimate": job.get("estimate")}
+    out = {"status": job["status"], "estimate": job.get("estimate"),
+           "model": job.get("model", "demucs")}
     if job["status"] == "processing" and "started" in job:
         out["elapsed_so_far"] = round(time.time() - job["started"], 1)
     if job["status"] == "done":

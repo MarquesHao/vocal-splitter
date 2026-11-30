@@ -8,6 +8,8 @@
 | 组件 | 用途 | 来源 | 许可证 |
 | --- | --- | --- | --- |
 | Demucs (htdemucs) | 人声/伴奏分离模型与推理代码 | https://github.com/facebookresearch/demucs （维护分支 adefossez/demucs） | 代码 MIT（Copyright (c) Meta Platforms, Inc.） |
+| Mel-Band RoFormer（人声权重） | 高质量模型权重 `vocals_mel_band_roformer.ckpt` | 训练者 Kimberley Jensen，Hugging Face 仓库 `KimberleyJSN/melbandroformer` | 模型卡标注 MIT（权重不随本仓库分发，见下节） |
+| audio-separator | RoFormer 推理工具（独立 venv 子进程） | https://github.com/nomadkaraoke/python-audio-separator | MIT |
 | PyTorch / torchaudio | 模型推理运行时 | https://pytorch.org | BSD-3-Clause |
 | FastAPI / Starlette | Web 后端框架 | https://fastapi.tiangolo.com | MIT / BSD-3-Clause |
 | Uvicorn | ASGI 服务器 | https://www.uvicorn.org | BSD-3-Clause |
@@ -28,6 +30,14 @@
   自动下载权重到使用者自己的机器上。
 - 因此：**将本工具用于商业用途前，请自行评估模型权重的授权问题**；
   个人学习、科研用途与上游的提供方式一致。
+
+## 关于 Mel-Band RoFormer 模型权重
+
+- 权重由训练者 Kimberley Jensen 发布在其 Hugging Face 仓库
+  `KimberleyJSN/melbandroformer`，模型卡标注 **MIT** 许可证；
+  经 audio-separator（UVR 生态）分发，官方发布有 SHA-256 校验值可核对。
+- **本仓库同样不分发这份权重**（`.gitignore` 已排除 `*.ckpt`），
+  使用者自行从上述来源下载到 `roformer/models/` 后使用。
 
 ## 引用
 

@@ -4,8 +4,9 @@
 功能形态类似 vocalremover.org，但完全跑在你自己的服务器上：不调任何云端 API、
 没有次数限制、音频不出自己的机器。
 
-分离模型用的是 Meta 开源的 **Demucs v4（htdemucs）**——目前开源里分离质量
-最好的一档。**使用前请先看 [第三方组件与许可证说明](THIRD_PARTY_NOTICES.md)，
+分离模型有两个可选（上传时选，默认快速款）：Meta 开源的 **Demucs v4（htdemucs）**
+和 **Mel-Band RoFormer**（质量更高、慢很多），见下面「模型选择」一节。
+**使用前请先看 [第三方组件与许可证说明](THIRD_PARTY_NOTICES.md)，
 尤其是模型权重那一节。**
 
 ## 在线演示
@@ -17,6 +18,7 @@
 
 ## 功能
 
+- 双模型可选：快速（Demucs）/ 高质量（Mel-Band RoFormer），上传时自己选
 - 拖拽 / 点击上传（mp3 / wav / m4a / flac / ogg，≤ 40MB）
 - 处理进度提示（排队 / 分离中 / 预计耗时），串行队列，一次只算一首
 - 完成后双音轨播放器在线试听，MP3 与 WAV 两种格式下载
@@ -24,10 +26,33 @@
 - 结果保留 2 小时自动删除，源文件处理完即删
 - 自带限流：同时排队上限、单 IP 每小时提交上限（常量在 `app.py` 顶部可改）
 
+## 模型选择
+
+上传时在页面上选模型，不选就是默认的快速款。两个模型共用同一个串行队列。
+
+| | 快速 · Demucs（默认） | 高质量 · Mel-Band RoFormer |
+| --- | --- | --- |
+| 优点 | 速度快，质量稳定，日常用足够 | 人声更干净，串音更少，细节保留更好 |
+| 缺点 | 伴奏串音略多，人声边缘偶有残留 | 慢很多，要多等 |
+| 实测耗时（纯 CPU 4 核） | 75 秒的歌约 53 秒；3 分钟约 2 分钟 | 75 秒的歌约 400 秒；3 分钟约 14 分钟 |
+| 权重 | 约 80MB，首次运行自动下载 | 约 871MB，需按下面说明预先放好 |
+
+RoFormer 的部署要点（Demucs 不需要这些）：
+
+- 它跑在**独立的 venv** 里（依赖和主服务冲突风险大，别装进主 venv）：
+  在 `roformer/` 下建 venv 并装 `audio-separator`（CPU 版 torch），
+  子进程入口是仓库里的 `roformer/runner.py`，`app.py` 会以低优先级调用它。
+- 权重 `vocals_mel_band_roformer.ckpt`（含同名 `.yaml`）放到 `roformer/models/`。
+  来源：作者 Kimberley Jensen 的 Hugging Face 仓库 `KimberleyJSN/melbandroformer`，
+  模型卡标注 **MIT**；国内可走 hf-mirror 镜像下载。**本仓库不分发权重**，
+  口径与 Demucs 权重一致，详见 `THIRD_PARTY_NOTICES.md`。
+- 内存占用明显更高（推理峰值约 2.6GB），机器内存小的慎选。
+
 ## 效果与耗时（实测）
 
-纯 CPU、4 核服务器实测：75 秒的歌约 53 秒；3 分钟的歌约 125 秒；
-整首 4 分钟的歌约 3 分钟。有 GPU 会快得多，但本项目按 CPU 场景设计。
+纯 CPU、4 核服务器实测（Demucs）：75 秒的歌约 53 秒；3 分钟的歌约 125 秒；
+整首 4 分钟的歌约 3 分钟。RoFormer 约为 Demucs 的 7 倍耗时（见上表）。
+有 GPU 会快得多，但本项目按 CPU 场景设计。
 
 ## 安装部署
 
@@ -86,6 +111,7 @@ loginctl enable-linger $USER   # 开机自启（可选）
 ```
 app.py                          后端（FastAPI 单文件，含内嵌页面）
 page.html                       页面模板源文件（改页面改这个，再同步进 app.py）
+roformer/runner.py              RoFormer 子进程入口（需自备 roformer/venv 与 models/权重）
 requirements.txt                Python 依赖
 .env.example                    配置示例（令牌等）
 start.sh.example                简单启动脚本示例
@@ -103,8 +129,9 @@ LICENSE                         本项目代码的 MIT 许可证
 
 ## 工作原理（简述）
 
-上传 → ffmpeg 统一格式 → Demucs（htdemucs 两轨模式）本地推理 →
-输出人声轨 + 伴奏轨的 WAV → 转一份 MP3 供网页播放 → 页面轮询任务状态展示结果。
+上传 → ffmpeg 统一格式 → 按所选模型本地推理（Demucs 走主 venv；
+RoFormer 走 roformer/ 独立 venv 子进程）→ 输出人声轨 + 伴奏轨的 WAV →
+转一份 MP3 供网页播放 → 页面轮询任务状态展示结果。
 全程在本机完成，模型权重只在首次运行时下载一次。
 
 ## License
