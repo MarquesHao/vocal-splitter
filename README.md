@@ -25,6 +25,7 @@
 - 「最近的分离」历史列表：刷新页面不丢，服务重启后未完成的任务自动续跑
 - 结果保留 2 小时自动删除，源文件处理完即删
 - 自带限流：同时排队上限、单 IP 每小时提交上限（常量在 `app.py` 顶部可改）
+- AI 接入：附带 MCP 服务，AI 助手可直接调用分离（见「AI 接入」一节）
 
 ## 模型选择
 
@@ -53,6 +54,84 @@ RoFormer 的部署要点（Demucs 不需要这些）：
 纯 CPU、4 核服务器实测（Demucs）：75 秒的歌约 53 秒；3 分钟的歌约 125 秒；
 整首 4 分钟的歌约 3 分钟。RoFormer 约为 Demucs 的 7 倍耗时（见上表）。
 有 GPU 会快得多，但本项目按 CPU 场景设计。
+
+## AI 接入（MCP）
+
+仓库 `mcp/` 目录附带一个 MCP 服务，让 AI 助手（Claude Code、
+Claude Desktop 等支持 MCP 的客户端）直接调用分离：说一句
+「把这首歌的人声分离出来」，AI 自己上传、等待、把人声和伴奏
+下载回本地。
+
+它跑在使用者自己的机器上（stdio 传输），通过 HTTP 调用一个
+vocal-splitter 实例（自建的或上面的演示站），服务端不用改。
+工具两个：`submit_separation(file_path, model)` 提交、
+`get_separation_result(job_id)` 取结果（异步，先提交再轮询）。
+安装与配置示例见 [mcp/README.md](mcp/README.md)。
+给 AI 看的项目说明书在仓库根目录 [llms.txt](llms.txt)。
+
+## API
+
+全部路由挂在令牌路径 `/<token>/` 下（`<token>` 即部署时设置的
+`VS_TOKEN`；演示站的令牌就在演示链接里），无令牌一律 404。
+
+### 提交分离
+
+```
+POST /<token>/api/upload
+Content-Type: multipart/form-data
+
+file=@song.mp3
+model=demucs        # demucs（快速，默认）或 roformer（高质量）
+```
+
+返回 `{"job_id": "abc123..."}`。文件支持 mp3/wav/m4a/flac/ogg/aac，
+不超过 40MB。
+
+```bash
+curl -F file=@song.mp3 -F model=demucs \
+  http://your-host:18765/<token>/api/upload
+```
+
+### 查状态
+
+```
+GET /<token>/api/status/{job_id}
+```
+
+```json
+{"status": "processing", "estimate": 63, "model": "demucs", "elapsed_so_far": 21.4}
+```
+
+`status` 为 `queued` / `processing` / `done` / `error`；
+`estimate` 是预计总耗时（秒）；完成时带 `elapsed`（实际耗时），
+失败时带 `error`。任务不存在或已过期返回 404。
+
+### 下载结果
+
+```
+GET /<token>/api/file/{job_id}/vocals.mp3      # 纯人声
+GET /<token>/api/file/{job_id}/no_vocals.mp3   # 伴奏
+GET /<token>/api/file/{job_id}/vocals.wav
+GET /<token>/api/file/{job_id}/no_vocals.wav
+```
+
+加 `?dl=1` 时带下载文件名（`原名-人声.mp3` 这类）。
+
+### 任务列表
+
+```
+GET /<token>/api/jobs
+```
+
+返回 `{"jobs": [...]}`，每项含 job_id、文件名、状态、模型、预计/实际耗时。
+
+### 限流与保留
+
+- 任务串行处理；同时排队+处理最多 4 个，超限返回 429
+- 单 IP 每小时最多提交 5 次，超限返回 429
+- 结果保留 2 小时后自动删除，源文件处理完即删
+
+（以上常量在 `app.py` 顶部，自建实例可改。）
 
 ## 安装部署
 
@@ -112,6 +191,8 @@ loginctl enable-linger $USER   # 开机自启（可选）
 app.py                          后端（FastAPI 单文件，含内嵌页面）
 page.html                       页面模板源文件（改页面改这个，再同步进 app.py）
 roformer/runner.py              RoFormer 子进程入口（需自备 roformer/venv 与 models/权重）
+mcp/                            AI 接入的 MCP 服务（server.py + 说明，跑在使用者机器上）
+llms.txt                        给 AI 看的项目说明书
 requirements.txt                Python 依赖
 .env.example                    配置示例（令牌等）
 start.sh.example                简单启动脚本示例

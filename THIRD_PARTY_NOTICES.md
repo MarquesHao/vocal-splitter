@@ -17,6 +17,8 @@
 | python-multipart | 文件上传解析 | https://github.com/Kludex/python-multipart | Apache-2.0 |
 | NumPy | 数值计算 | https://numpy.org | BSD-3-Clause |
 | ffmpeg | 音频格式转换（外部系统工具，需自行安装，本仓库不分发） | https://ffmpeg.org | LGPL-2.1+ / GPL（视构建而定） |
+| MCP Python SDK（`mcp`） | `mcp/` 下 AI 接入服务的协议实现（跑在使用者机器上，不进服务端） | https://github.com/modelcontextprotocol/python-sdk | MIT |
+| httpx | `mcp/` 服务调用 HTTP API 的客户端 | https://www.python-httpx.org | BSD-3-Clause |
 
 ## ⚠️ 关于 Demucs 模型权重（重要）
 

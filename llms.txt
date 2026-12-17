@@ -1,0 +1,59 @@
+# vocal-splitter（人声分离工具）
+
+> 自托管 Web 版人声分离工具：上传一首歌，拆出「纯人声」和「去人声伴奏」
+> 两条音轨，网页试听/下载。功能形态类似 vocalremover.org，但完全跑在
+> 自己的服务器上，不调云端 API。开源（MIT），作者 Muse。
+> 仓库：https://github.com/MarquesHao/vocal-splitter
+> 在线演示：见仓库 README「在线演示」一节（低配个人服务器，排队串行，
+> 结果保留 2 小时）。
+
+## 模型（二选一，上传时选，默认快速款）
+
+- demucs（快速，默认）：Meta Demucs v4 (htdemucs)。质量稳定，
+  3 分钟的歌约 2 分钟（纯 CPU 4 核实测）；缺点是伴奏串音略多。
+- roformer（高质量）：Mel-Band RoFormer。人声更干净、串音更少、
+  细节更好；缺点是慢，3 分钟的歌约 17 分钟，内存峰值约 2.6GB。
+
+## AI 接入（MCP）
+
+仓库 `mcp/` 目录有现成的 MCP 服务（Python，stdio 传输），
+AI 助手装上后可直接调用分离。工具两个：
+
+- submit_separation(file_path, model="demucs")：上传本地音频
+  （mp3/wav/m4a/flac/ogg/aac，≤40MB），返回 job_id 与预计耗时。
+- get_separation_result(job_id, output_dir="")：查状态；完成后把
+  vocals/no_vocals 的 mp3+wav 下载到本地并返回路径。
+
+配置：环境变量 VOCAL_SPLITTER_URL = 实例完整基址（含令牌路径），
+如 http://your-host:18765/<token>。安装与 Claude Code / Claude Desktop
+配置示例见 mcp/README.md。分离是异步的，先提交再轮询（间隔 20–30 秒），
+结果保留 2 小时。
+
+## HTTP API 概要
+
+全部路由挂在令牌路径 /<token>/ 下，无令牌一律 404。
+
+- POST /<token>/api/upload：multipart 表单，file=音频文件，
+  model=demucs|roformer（缺省 demucs）。返回 {"job_id": "..."}。
+- GET /<token>/api/status/{job_id}：返回 status
+  （queued/processing/done/error）、estimate（预计秒数）、model，
+  完成时带 elapsed，失败时带 error。
+- GET /<token>/api/jobs：最近任务列表 {"jobs": [...]}。
+- GET /<token>/api/file/{job_id}/{name}：下载结果文件，
+  name ∈ vocals.mp3 / vocals.wav / no_vocals.mp3 / no_vocals.wav，
+  加 ?dl=1 带下载文件名。
+
+限流：同时排队+处理最多 4 个任务，单 IP 每小时最多提交 5 次，
+超限返回 429；文件上限 40MB；结果保留 2 小时后自动删除，
+源文件处理完即删。
+
+## 自托管
+
+见仓库 README「安装部署」：Python 3.12 + ffmpeg，单文件 FastAPI 后端
+（app.py），令牌从环境变量 VS_TOKEN 读取。RoFormer 需独立 venv +
+预下载权重（仓库不分发权重，来源与许可证见 THIRD_PARTY_NOTICES.md，
+尤其注意 Demucs 权重不在 MIT 覆盖范围内）。
+
+## 许可证
+
+本项目代码 MIT。第三方组件与模型权重说明见 THIRD_PARTY_NOTICES.md。
