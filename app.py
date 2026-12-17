@@ -38,8 +38,8 @@ ROFORMER_DIR = BASE / "roformer"
 ROFORMER_PY = str(ROFORMER_DIR / "venv" / "bin" / "python")
 ROFORMER_RUNNER = str(ROFORMER_DIR / "runner.py")
 ROFORMER_MODEL_DIR = str(ROFORMER_DIR / "models")
-# 预估公式（实测标定）：demucs 时长×0.65+15；roformer 时长×4.5+10
-ESTIMATE_FACTOR = {"demucs": (0.65, 15), "roformer": (4.5, 10)}
+# 预估公式（实测标定）：demucs 时长×0.65+15；roformer 时长×5.5+10
+ESTIMATE_FACTOR = {"demucs": (0.65, 15), "roformer": (5.5, 10)}
 
 MAX_BYTES = 40 * 1024 * 1024  # 40MB
 MAX_ACTIVE = 4          # 排队+处理中最多 4 个任务，超了直接拒绝
@@ -353,7 +353,7 @@ PAGE = r"""
       <div class="model-card" data-model="roformer">
         <div class="mc-head"><span class="dot"></span>高质量 · Mel-Band RoFormer</div>
         <div class="mc-line pro"><b>优点：</b>人声更干净，串音更少，细节保留更好。</div>
-        <div class="mc-line con"><b>缺点：</b>慢很多，一首 3 分钟的歌约 14 分钟，要多等。</div>
+        <div class="mc-line con"><b>缺点：</b>慢很多，一首 3 分钟的歌约 17 分钟，要多等。</div>
       </div>
     </div>
     <div class="actions" id="actions"><button class="btn" id="go" disabled>开始分离</button></div>
