@@ -103,6 +103,8 @@ def cleanup_old():
         dead = [j for j, v in jobs.items() if now - v["created"] > KEEP_SEC]
         for j in dead:
             jobs.pop(j, None)
+    if dead:
+        save_jobs()  # 清理结果落盘，否则 jobs.json 里过期记录一直残留
     for folder in (UPLOADS, RESULTS):
         for p in folder.iterdir():
             try:
