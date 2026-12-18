@@ -2,4 +2,4 @@ demucs>=4.0
 numpy
 fastapi
 uvicorn[standard]
-python-multipart
+python-multipart>=0.0.36
