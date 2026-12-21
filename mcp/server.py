@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """vocal-splitter 的 MCP 服务：让 AI 助手直接调用人声分离。
 
-跑在使用者自己的机器上（stdio 传输），把本地音频上传到一个
+跑在使用者自己的机器上（stdio 传输），把本地音频（或视频）上传到一个
 vocal-splitter 实例（自建的或公开演示站），分离完成后把人声/伴奏
-下载回本地。服务端本身不需要任何改动。
+下载回本地；传视频时还会一并下载回填好的人声/伴奏版 MP4。
 
 配置：环境变量 VOCAL_SPLITTER_URL = 实例的完整基址（含令牌路径），
 例如 http://your-host:18765/<token>（不要带结尾斜杠也行）。
@@ -18,8 +18,11 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 BASE_URL = os.environ.get("VOCAL_SPLITTER_URL", "").rstrip("/")
-ALLOWED_EXT = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
-MAX_BYTES = 40 * 1024 * 1024  # 服务端上限 40MB
+AUDIO_EXT = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+ALLOWED_EXT = AUDIO_EXT | VIDEO_EXT
+MAX_AUDIO_BYTES = 40 * 1024 * 1024   # 服务端音频上限 40MB
+MAX_VIDEO_BYTES = 100 * 1024 * 1024  # 服务端视频上限 100MB
 RESULT_FILES = ("vocals.mp3", "no_vocals.mp3", "vocals.wav", "no_vocals.wav")
 MODELS = ("demucs", "roformer")
 
@@ -77,8 +80,10 @@ async def submit_separation(file_path: str, model: str = "demucs") -> dict:
     - roformer（高质量）：人声更干净、串音更少、细节更好；
       缺点是慢很多，3 分钟的歌约 17 分钟。做精修、翻唱伴奏选它。
 
-    file_path 是本地音频文件的绝对路径，支持 mp3/wav/m4a/flac/ogg/aac，
-    不超过 40MB。分离是异步的：本工具只负责提交，不等待完成。
+    file_path 是本地文件的绝对路径：音频支持 mp3/wav/m4a/flac/ogg/aac
+    （不超过 40MB）；也支持视频 mp4/mov/mkv/webm/avi（不超过 100MB，
+    服务端自动抽声音分离，并额外产出回填好的人声/伴奏版 MP4）。
+    分离是异步的：本工具只负责提交，不等待完成。
     任务串行排队，结果保留 2 小时，记得及时取。
     """
     if model not in MODELS:
@@ -94,10 +99,13 @@ async def submit_separation(file_path: str, model: str = "demucs") -> dict:
             f"不支持的格式 {ext or '(无扩展名)'}，"
             f"请用 {'/'.join(sorted(e[1:] for e in ALLOWED_EXT))} 之一。"
         )
+    is_video = ext in VIDEO_EXT
+    max_bytes = MAX_VIDEO_BYTES if is_video else MAX_AUDIO_BYTES
     size = path.stat().st_size
-    if size > MAX_BYTES:
+    if size > max_bytes:
         raise ToolError(
-            f"文件 {size / 1024 / 1024:.1f}MB，超过服务端 40MB 上限。"
+            f"文件 {size / 1024 / 1024:.1f}MB，超过服务端"
+            f"{'视频 100MB' if is_video else '音频 40MB'}上限。"
             "请先压缩或截取后再提交。"
         )
     base = _base()
@@ -141,7 +149,8 @@ async def get_separation_result(job_id: str, output_dir: str = "") -> dict:
       （建议间隔 20–30 秒；roformer 任务总耗时可达十几分钟）。
     - 已完成：下载 vocals.mp3 / no_vocals.mp3 / vocals.wav / no_vocals.wav
       到 output_dir（默认当前目录下的 vocal-splitter-output/<job_id>/），
-      返回每个文件的本地绝对路径与大小。
+      返回每个文件的本地绝对路径与大小。提交的是视频时，还会一并下载
+      回填好的 vocals.mp4（人声版视频）/ no_vocals.mp4（伴奏版视频）。
     - 失败或已过期（结果只保留 2 小时）：明确报错，需要重新 submit_separation。
     """
     base = _base()
@@ -177,7 +186,7 @@ async def get_separation_result(job_id: str, output_dir: str = "") -> dict:
         )
         dest_dir.mkdir(parents=True, exist_ok=True)
         files = {}
-        for name in RESULT_FILES:
+        for name in RESULT_FILES + tuple(st.get("video_files") or ()):
             r = await client.get(f"{base}/api/file/{job_id}/{name}")
             if r.status_code != 200:
                 raise _http_error(r, f"下载 {name}")
@@ -191,7 +200,12 @@ async def get_separation_result(job_id: str, output_dir: str = "") -> dict:
         "elapsed_seconds": st.get("elapsed"),
         "output_dir": str(dest_dir.resolve()),
         "files": files,
-        "next_step": "分离完成。人声轨是 vocals.*，伴奏轨是 no_vocals.*，mp3/wav 各一份。",
+        "video_error": st.get("video_error"),
+        "next_step": (
+            "分离完成。人声轨是 vocals.*，伴奏轨是 no_vocals.*，mp3/wav 各一份"
+            + ("；vocals.mp4 / no_vocals.mp4 是回填好的人声/伴奏版视频。"
+               if st.get("video_files") else "。")
+        ),
     }
 
 

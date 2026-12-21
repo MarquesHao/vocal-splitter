@@ -12,8 +12,8 @@ vocal-splitter 实例——可以是你自建的，也可以是公开演示站�
 
 | 工具 | 作用 |
 | --- | --- |
-| `submit_separation(file_path, model="demucs")` | 上传本地音频提交分离，返回 `job_id` 与预计耗时 |
-| `get_separation_result(job_id, output_dir="")` | 查状态；完成后下载人声/伴奏（mp3+wav）到本地，返回文件路径 |
+| `submit_separation(file_path, model="demucs")` | 上传本地音频/视频提交分离，返回 `job_id` 与预计耗时 |
+| `get_separation_result(job_id, output_dir="")` | 查状态；完成后下载人声/伴奏（mp3+wav，视频任务含回填 MP4）到本地，返回文件路径 |
 
 模型二选一，提交时定：
 
@@ -22,7 +22,9 @@ vocal-splitter 实例——可以是你自建的，也可以是公开演示站�
 
 分离是异步的：先 submit 拿 `job_id`，再轮询 get_separation_result
 （建议间隔 20–30 秒）。结果在服务端只保留 2 小时，及时取。
-文件支持 mp3/wav/m4a/flac/ogg/aac，不超过 40MB。
+音频支持 mp3/wav/m4a/flac/ogg/aac（不超过 40MB）；视频支持
+mp4/mov/mkv/webm/avi（不超过 100MB，自动抽声音分离并回填产出
+人声版/伴奏版 MP4）。
 
 ## 安装
 

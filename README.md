@@ -1,6 +1,8 @@
 # 人声分离工具（自托管 Web 版）
 
-上传一首歌，AI 拆出「纯人声」和「去人声伴奏」两条音轨，网页上直接试听、下载。
+上传一首歌（或一段视频），AI 拆出「纯人声」和「去人声伴奏」两条音轨，
+网页上直接试听、下载；传视频还会把分离后的声音回填进原画面，
+额外产出去人声版 / 纯人声版两个 MP4。
 功能形态类似 vocalremover.org，但完全跑在你自己的服务器上：不调任何云端 API、
 没有次数限制、音频不出自己的机器。
 
@@ -19,7 +21,9 @@
 ## 功能
 
 - 双模型可选：快速（Demucs）/ 高质量（Mel-Band RoFormer），上传时自己选
-- 拖拽 / 点击上传（mp3 / wav / m4a / flac / ogg，≤ 40MB）
+- 拖拽 / 点击上传：音频 mp3 / wav / m4a / flac / ogg / aac（≤ 40MB）；
+  视频 mp4 / mov / mkv / webm / avi（≤ 100MB，自动抽声音分离）
+- 视频回填：分离后把人声 / 伴奏分别填回原画面，产出两个 MP4 一并下载
 - 处理进度提示（排队 / 分离中 / 预计耗时），串行队列，一次只算一首
 - 完成后双音轨播放器在线试听，MP3 与 WAV 两种格式下载
 - 「最近的分离」历史列表：刷新页面不丢，服务重启后未完成的任务自动续跑
@@ -84,8 +88,10 @@ file=@song.mp3
 model=demucs        # demucs（快速，默认）或 roformer（高质量）
 ```
 
-返回 `{"job_id": "abc123..."}`。文件支持 mp3/wav/m4a/flac/ogg/aac，
-不超过 40MB。
+返回 `{"job_id": "abc123..."}`。音频支持 mp3/wav/m4a/flac/ogg/aac，
+不超过 40MB；视频支持 mp4/mov/mkv/webm/avi，不超过 100MB，
+服务端自动抽声音轨分离（无声音轨的视频返回 400），并额外回填
+产出人声版 / 伴奏版 MP4。
 
 ```bash
 curl -F file=@song.mp3 -F model=demucs \
@@ -104,7 +110,9 @@ GET /<token>/api/status/{job_id}
 
 `status` 为 `queued` / `processing` / `done` / `error`；
 `estimate` 是预计总耗时（秒）；完成时带 `elapsed`（实际耗时），
-失败时带 `error`。任务不存在或已过期返回 404。
+失败时带 `error`。视频任务带 `is_video: true`，完成时若回填成功
+带 `video_files`（如 `["vocals.mp4", "no_vocals.mp4"]`），
+回填失败带 `video_error`（音频版仍可下载）。任务不存在或已过期返回 404。
 
 ### 下载结果
 
@@ -113,6 +121,8 @@ GET /<token>/api/file/{job_id}/vocals.mp3      # 纯人声
 GET /<token>/api/file/{job_id}/no_vocals.mp3   # 伴奏
 GET /<token>/api/file/{job_id}/vocals.wav
 GET /<token>/api/file/{job_id}/no_vocals.wav
+GET /<token>/api/file/{job_id}/vocals.mp4      # 人声版视频（仅视频任务）
+GET /<token>/api/file/{job_id}/no_vocals.mp4   # 伴奏版视频（仅视频任务）
 ```
 
 加 `?dl=1` 时带下载文件名（`原名-人声.mp3` 这类）。
@@ -123,13 +133,15 @@ GET /<token>/api/file/{job_id}/no_vocals.wav
 GET /<token>/api/jobs
 ```
 
-返回 `{"jobs": [...]}`，每项含 job_id、文件名、状态、模型、预计/实际耗时。
+返回 `{"jobs": [...]}`，每项含 job_id、文件名、状态、模型、预计/实际耗时；
+视频任务另带 `is_video` / `video_files` / `video_error`（有才带）。
 
 ### 限流与保留
 
 - 任务串行处理；同时排队+处理最多 4 个，超限返回 429
 - 单 IP 每小时最多提交 5 次，超限返回 429
-- 结果保留 2 小时后自动删除，源文件处理完即删
+- 文件上限：音频 40MB，视频 100MB
+- 结果保留 2 小时后自动删除，源文件（含源视频）处理完即删
 
 （以上常量在 `app.py` 顶部，自建实例可改。）
 

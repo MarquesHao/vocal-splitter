@@ -1,7 +1,8 @@
 # vocal-splitter（人声分离工具）
 
-> 自托管 Web 版人声分离工具：上传一首歌，拆出「纯人声」和「去人声伴奏」
-> 两条音轨，网页试听/下载。功能形态类似 vocalremover.org，但完全跑在
+> 自托管 Web 版人声分离工具：上传一首歌或一段视频，拆出「纯人声」和
+> 「去人声伴奏」两条音轨，网页试听/下载；视频还会回填产出去人声版 /
+> 纯人声版两个 MP4。功能形态类似 vocalremover.org，但完全跑在
 > 自己的服务器上，不调云端 API。开源（MIT），作者 Muse。
 > 仓库：https://github.com/MarquesHao/vocal-splitter
 > 在线演示：见仓库 README「在线演示」一节（低配个人服务器，排队串行，
@@ -20,9 +21,11 @@
 AI 助手装上后可直接调用分离。工具两个：
 
 - submit_separation(file_path, model="demucs")：上传本地音频
-  （mp3/wav/m4a/flac/ogg/aac，≤40MB），返回 job_id 与预计耗时。
+  （mp3/wav/m4a/flac/ogg/aac，≤40MB）或视频（mp4/mov/mkv/webm/avi，
+  ≤100MB，自动抽声音分离），返回 job_id 与预计耗时。
 - get_separation_result(job_id, output_dir="")：查状态；完成后把
-  vocals/no_vocals 的 mp3+wav 下载到本地并返回路径。
+  vocals/no_vocals 的 mp3+wav 下载到本地并返回路径；视频任务还会
+  一并下载回填好的 vocals.mp4 / no_vocals.mp4。
 
 配置：环境变量 VOCAL_SPLITTER_URL = 实例完整基址（含令牌路径），
 如 http://your-host:18765/<token>。安装与 Claude Code / Claude Desktop
@@ -33,19 +36,21 @@ AI 助手装上后可直接调用分离。工具两个：
 
 全部路由挂在令牌路径 /<token>/ 下，无令牌一律 404。
 
-- POST /<token>/api/upload：multipart 表单，file=音频文件，
+- POST /<token>/api/upload：multipart 表单，file=音频或视频文件，
   model=demucs|roformer（缺省 demucs）。返回 {"job_id": "..."}。
+  无声音轨的视频返回 400。
 - GET /<token>/api/status/{job_id}：返回 status
   （queued/processing/done/error）、estimate（预计秒数）、model，
-  完成时带 elapsed，失败时带 error。
+  完成时带 elapsed，失败时带 error；视频任务带 is_video，
+  回填成功带 video_files，失败带 video_error。
 - GET /<token>/api/jobs：最近任务列表 {"jobs": [...]}。
 - GET /<token>/api/file/{job_id}/{name}：下载结果文件，
   name ∈ vocals.mp3 / vocals.wav / no_vocals.mp3 / no_vocals.wav，
-  加 ?dl=1 带下载文件名。
+  视频任务另有 vocals.mp4 / no_vocals.mp4；加 ?dl=1 带下载文件名。
 
 限流：同时排队+处理最多 4 个任务，单 IP 每小时最多提交 5 次，
-超限返回 429；文件上限 40MB；结果保留 2 小时后自动删除，
-源文件处理完即删。
+超限返回 429；文件上限音频 40MB、视频 100MB；结果保留 2 小时后
+自动删除，源文件（含源视频）处理完即删。
 
 ## 自托管
 

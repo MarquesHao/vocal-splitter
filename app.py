@@ -41,11 +41,14 @@ ROFORMER_MODEL_DIR = str(ROFORMER_DIR / "models")
 # 预估公式（实测标定）：demucs 时长×0.65+15；roformer 时长×5.5+10
 ESTIMATE_FACTOR = {"demucs": (0.65, 15), "roformer": (5.5, 10)}
 
-MAX_BYTES = 40 * 1024 * 1024  # 40MB
+MAX_AUDIO_BYTES = 40 * 1024 * 1024   # 音频上限 40MB
+MAX_VIDEO_BYTES = 100 * 1024 * 1024  # 视频上限 100MB
 MAX_ACTIVE = 4          # 排队+处理中最多 4 个任务，超了直接拒绝
 PER_IP_PER_HOUR = 5     # 每个 IP 每小时最多提交 5 次
 ip_history: dict[str, list] = {}
-ALLOWED_EXT = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
+AUDIO_EXT = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+ALLOWED_EXT = AUDIO_EXT | VIDEO_EXT
 KEEP_SEC = 2 * 3600  # 结果保留 2 小时
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -81,9 +84,14 @@ def load_jobs():
                 if up.name.startswith(d.name + "-"):
                     name = up.name[len(d.name) + 1:]
                     break
-            jobs[d.name] = {"status": "done", "created": d.stat().st_mtime,
-                            "name": name, "duration": 0, "estimate": None,
-                            "elapsed": None, "recovered": True}
+            rec = {"status": "done", "created": d.stat().st_mtime,
+                   "name": name, "duration": 0, "estimate": None,
+                   "elapsed": None, "recovered": True}
+            vfiles = [f for f in ("vocals.mp4", "no_vocals.mp4") if (d / f).exists()]
+            if vfiles:
+                rec["is_video"] = True
+                rec["video_files"] = vfiles
+            jobs[d.name] = rec
     # 重启时还在处理中的：源文件还在就重新排队跑完，不在就标中断
     for jid, j in list(jobs.items()):
         if j["status"] in ("queued", "processing"):
@@ -128,11 +136,65 @@ def probe_duration(path: Path) -> float:
         return 0.0
 
 
+def probe_streams(path: Path):
+    """返回 (有声音轨, 有画面流)。探不到一律 (False, False)。"""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30)
+        types = [ln.strip().strip(",") for ln in out.stdout.splitlines() if ln.strip()]
+        return ("audio" in types, "video" in types)
+    except Exception:
+        return (False, False)
+
+
+def remux_videos(src: Path, outdir: Path):
+    """把分离好的人声/伴奏回填进原视频画面，产出 vocals.mp4 / no_vocals.mp4。
+    画面流优先 copy 不重编码；不兼容时兜底重编码；仍失败只交付音频并注明。
+    返回 (成功的文件名列表, 错误说明或 None)。"""
+    done_files, failed = [], []
+    for name in ("vocals", "no_vocals"):
+        wav = outdir / f"{name}.wav"
+        out = outdir / f"{name}.mp4"
+        attempts = [
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-i", str(wav),
+             "-map", "0:v:0", "-map", "1:a:0",
+             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+             "-movflags", "+faststart", str(out)],
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-i", str(wav),
+             "-map", "0:v:0", "-map", "1:a:0",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+             "-movflags", "+faststart", str(out)],
+        ]
+        ok = False
+        for cmd in attempts:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+            except subprocess.TimeoutExpired:
+                break
+            if proc.returncode == 0 and out.exists() and out.stat().st_size > 0:
+                ok = True
+                break
+            out.unlink(missing_ok=True)
+        if ok:
+            done_files.append(f"{name}.mp4")
+        else:
+            failed.append(name)
+    if not failed:
+        return done_files, None
+    if done_files:
+        return done_files, "部分视频版生成失败，音频版可正常下载"
+    return done_files, "视频版生成失败，音频版可正常下载"
+
+
 def run_job(job_id: str, src: Path):
     job = jobs[job_id]
     model = job.get("model", "demucs")
     if model not in MODELS:
         model = "demucs"
+    extracted = None  # 视频抽出的声音轨临时文件
     with queue_lock:
         job["status"] = "processing"
         job["started"] = time.time()
@@ -142,13 +204,26 @@ def run_job(job_id: str, src: Path):
         env = dict(os.environ)
         env["HF_ENDPOINT"] = "https://hf-mirror.com"
         try:
+            sep_src = src
+            if job.get("is_video"):
+                # 视频先抽声音轨转 44.1kHz wav，再走现有分离流水线
+                extracted = UPLOADS / f"{job_id}-audio.wav"
+                proc = subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn",
+                     "-ar", "44100", "-ac", "2", str(extracted)],
+                    capture_output=True, text=True, timeout=600)
+                if proc.returncode != 0 or not extracted.exists():
+                    job["status"] = "error"
+                    job["error"] = "抽取视频声音失败，请确认视频带声音轨后重试"
+                    return
+                sep_src = extracted
             if model == "roformer":
                 # RoFormer 走独立 venv 子进程（nice 低优先级），输出 wav 直接落 outdir
                 dur = job.get("duration") or 0
                 timeout = int(dur * 6 + 600) if dur else 7200
                 proc = subprocess.run(
                     ["nice", "-n", "10", ROFORMER_PY, ROFORMER_RUNNER,
-                     str(src), str(outdir), ROFORMER_MODEL_DIR],
+                     str(sep_src), str(outdir), ROFORMER_MODEL_DIR],
                     capture_output=True, text=True, timeout=timeout, env=env)
                 if proc.returncode in (-15, -9):
                     job["status"] = "queued"  # 被重启打断，不算失败，重启后自动续跑
@@ -167,7 +242,7 @@ def run_job(job_id: str, src: Path):
             else:
                 proc = subprocess.run(
                     [VENV_PY, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
-                     "-o", str(outdir), str(src)],
+                     "-o", str(outdir), str(sep_src)],
                     capture_output=True, text=True, timeout=1800, env=env)
                 if proc.returncode in (-15, -9):
                     job["status"] = "queued"  # 被重启打断，不算失败，重启后自动续跑
@@ -176,7 +251,7 @@ def run_job(job_id: str, src: Path):
                     job["status"] = "error"
                     job["error"] = (proc.stderr or "分离失败")[-500:]
                     return
-                stem_dir = outdir / "htdemucs" / src.stem
+                stem_dir = outdir / "htdemucs" / sep_src.stem
                 vocals_wav = stem_dir / "vocals.wav"
                 accomp_wav = stem_dir / "no_vocals.wav"
             if (not vocals_wav or not accomp_wav
@@ -195,6 +270,13 @@ def run_job(job_id: str, src: Path):
                 # RoFormer 的原始长名 wav 就在 outdir 里，归一后删掉省空间
                 if wav.parent == outdir and wav.name != f"{name}.wav":
                     wav.unlink(missing_ok=True)
+            if job.get("is_video"):
+                # 回填：原画面 + 分离后的人声/伴奏 → 两个 MP4；失败不拖垮整个任务
+                video_files, video_error = remux_videos(src, outdir)
+                if video_files:
+                    job["video_files"] = video_files
+                if video_error:
+                    job["video_error"] = video_error
             job["status"] = "done"
             job["finished"] = time.time()
             job["elapsed"] = round(job["finished"] - job["started"], 1)
@@ -205,7 +287,10 @@ def run_job(job_id: str, src: Path):
             job["status"] = "error"
             job["error"] = str(e)[:500]
         finally:
+            if extracted is not None:
+                extracted.unlink(missing_ok=True)
             if job.get("status") != "queued":
+                # 源文件（含源视频，回填已完成）处理完立即删除
                 src.unlink(missing_ok=True)
             save_jobs()
 
@@ -310,6 +395,8 @@ PAGE = r"""
   .hist-card audio{width:100%;margin:4px 0 8px}
   .hist-card .lab{font-size:13px;color:var(--text-2);margin-top:6px}
   footer{color:var(--text-3);font-size:12px;text-align:center;margin-top:40px}
+  footer a{color:var(--text-2);text-decoration:none}
+  footer a:hover{color:var(--primary)}
   .hidden{display:none!important}
   @media (prefers-reduced-motion: reduce){*{animation:none!important}}
   @media (max-width:767px){
@@ -328,16 +415,16 @@ PAGE = r"""
 <div class="container">
   <header>
     <h1>人声分离工具</h1>
-    <p class="subtitle">上传一首歌，AI 拆出纯人声和伴奏两条音轨，在线试听、随下随走。</p>
+    <p class="subtitle">上传一首歌或一段视频，AI 拆出纯人声和伴奏两条音轨；视频还会回填成去人声 / 纯人声版。</p>
   </header>
 
   <section class="stage">
     <div class="drop" id="drop">
       <div class="icon">🎵</div>
-      <div class="main-text" id="dropText">拖拽音频文件到此处，或 <a href="javascript:void(0)">点击选择文件</a></div>
-      <div class="hint">支持 MP3 / WAV / M4A / FLAC / OGG，单文件不超过 40 MB</div>
+      <div class="main-text" id="dropText">拖拽音频或视频文件到此处，或 <a href="javascript:void(0)">点击选择文件</a></div>
+      <div class="hint">音频 MP3 / WAV / M4A / FLAC / OGG（≤ 40 MB）；视频 MP4 / MOV / MKV / WEBM（≤ 100 MB，自动抽声音分离并回填视频）</div>
     </div>
-    <input type="file" id="file" accept=".mp3,.wav,.m4a,.flac,.ogg,.aac,audio/*" class="hidden">
+    <input type="file" id="file" accept=".mp3,.wav,.m4a,.flac,.ogg,.aac,.mp4,.mov,.mkv,.webm,.avi,audio/*,video/*" class="hidden">
     <div class="filebar" id="filebar">
       <span class="fi">🎧</span>
       <span class="fn" id="fname"></span>
@@ -374,6 +461,7 @@ PAGE = r"""
       <div class="dl-row">
         <a id="dVocalsMp3" download>下载 MP3</a>
         <a id="dVocalsWav" class="wav" download>WAV 无损</a>
+        <a id="dVocalsMp4" class="wav hidden" download>人声视频</a>
       </div>
     </div>
     <div class="track-card">
@@ -384,6 +472,7 @@ PAGE = r"""
       <div class="dl-row">
         <a id="dAccMp3" download>下载 MP3</a>
         <a id="dAccWav" class="wav" download>WAV 无损</a>
+        <a id="dAccMp4" class="wav hidden" download>伴奏视频</a>
       </div>
     </div>
   </section>
@@ -396,7 +485,7 @@ PAGE = r"""
     <div id="histList"></div>
   </section>
 
-  <footer>AI 分离（Demucs / Mel-Band RoFormer 双模型可选）· 纯 CPU 处理 · 仅供自用</footer>
+  <footer>AI 分离（Demucs / Mel-Band RoFormer 双模型可选）· 纯 CPU 处理 · <a href="https://github.com/MarquesHao/vocal-splitter" target="_blank" rel="noopener">开源项目 · GitHub</a></footer>
 </div>
 <script>
 const BASE = location.pathname.replace(/\/?$/, '');
@@ -418,7 +507,7 @@ drop.ondragover=e=>{e.preventDefault();drop.classList.add('over');$('dropText').
 drop.ondragleave=()=>{drop.classList.remove('over');resetDropText();};
 drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');resetDropText();if(e.dataTransfer.files.length)setFile(e.dataTransfer.files[0]);};
 fileIn.onchange=()=>{if(fileIn.files.length)setFile(fileIn.files[0]);};
-function resetDropText(){$('dropText').innerHTML='拖拽音频文件到此处，或 <a href="javascript:void(0)">点击选择文件</a>';}
+function resetDropText(){$('dropText').innerHTML='拖拽音频或视频文件到此处，或 <a href="javascript:void(0)">点击选择文件</a>';}
 function setFile(f){
   picked=f;
   $('fname').textContent=f.name;
@@ -450,13 +539,16 @@ async function loadHistory(){
     if(j.status==='error'){
       card.innerHTML='<div class="hn">'+j.name+mtag+'</div><div class="hm">'+fmtTime(j.created)+' · <span style="color:var(--danger)">失败：'+(j.error||'')+'</span></div>';
     } else {
+      const vids=(j.video_files||[]).map(f=>'<a class="wav" href="'+BASE+'/api/file/'+j.job_id+'/'+f+'?dl=1" download>'+(f.startsWith('vocals')?'人声视频':'伴奏视频')+'</a>').join('');
       card.innerHTML='<div class="hn">'+j.name+mtag+'</div><div class="hm">'+fmtTime(j.created)+' · 用时 '+(j.elapsed??'?')+' 秒</div>'
         +'<div class="lab">🎤 纯人声</div><audio controls preload="none" src="'+BASE+'/api/file/'+j.job_id+'/vocals.mp3"></audio>'
         +'<div class="lab">🎹 伴奏</div><audio controls preload="none" src="'+BASE+'/api/file/'+j.job_id+'/no_vocals.mp3"></audio>'
         +'<div class="dl-row"><a href="'+BASE+'/api/file/'+j.job_id+'/vocals.mp3?dl=1" download>人声 MP3</a>'
         +'<a href="'+BASE+'/api/file/'+j.job_id+'/no_vocals.mp3?dl=1" download>伴奏 MP3</a>'
         +'<a class="wav" href="'+BASE+'/api/file/'+j.job_id+'/vocals.wav?dl=1" download>人声 WAV</a>'
-        +'<a class="wav" href="'+BASE+'/api/file/'+j.job_id+'/no_vocals.wav?dl=1" download>伴奏 WAV</a></div>';
+        +'<a class="wav" href="'+BASE+'/api/file/'+j.job_id+'/no_vocals.wav?dl=1" download>伴奏 WAV</a></div>'
+        +(vids?'<div class="dl-row" style="margin-top:10px">'+vids+'</div>':'')
+        +(j.video_error?'<div class="hm" style="color:var(--danger);margin-top:8px">'+j.video_error+'</div>':'');
     }
     box.appendChild(card);
   }
@@ -482,13 +574,18 @@ go.onclick=async()=>{
     else if(s.status==='processing') ptext.textContent='AI 正在分离人声与伴奏（'+(MODEL_LABEL[s.model]||MODEL_LABEL.demucs)+'）… 已用 '+sec+' 秒'+(s.estimate?'，预计约 '+s.estimate+' 秒':'');
     else if(s.status==='done'){
       clearInterval(timer); setBusy(false);
-      showAlert('ok','✅ 分离完成！实际用时 '+s.elapsed+' 秒，可在线试听或下载两条音轨。');
+      showAlert('ok','✅ 分离完成！实际用时 '+s.elapsed+' 秒，可在线试听或下载两条音轨。'+((s.video_files||[]).length?'视频版也已生成，在下方下载。':(s.video_error?'（'+s.video_error+'）':'')));
       $('aVocals').src=BASE+'/api/file/'+job.job_id+'/vocals.mp3';
       $('aAcc').src=BASE+'/api/file/'+job.job_id+'/no_vocals.mp3';
       $('dVocalsMp3').href=BASE+'/api/file/'+job.job_id+'/vocals.mp3?dl=1';
       $('dVocalsWav').href=BASE+'/api/file/'+job.job_id+'/vocals.wav?dl=1';
       $('dAccMp3').href=BASE+'/api/file/'+job.job_id+'/no_vocals.mp3?dl=1';
       $('dAccWav').href=BASE+'/api/file/'+job.job_id+'/no_vocals.wav?dl=1';
+      const vf=s.video_files||[];
+      $('dVocalsMp4').classList.toggle('hidden',!vf.includes('vocals.mp4'));
+      $('dAccMp4').classList.toggle('hidden',!vf.includes('no_vocals.mp4'));
+      $('dVocalsMp4').href=BASE+'/api/file/'+job.job_id+'/vocals.mp4?dl=1';
+      $('dAccMp4').href=BASE+'/api/file/'+job.job_id+'/no_vocals.mp4?dl=1';
       $('tracks').classList.add('show');
       $('again').classList.remove('hidden');
       $('keepNote').classList.remove('hidden');
@@ -539,7 +636,11 @@ async def upload(request: Request, file: UploadFile = File(...),
     ip_history[ip].append(now)
     ext = Path(file.filename or "").suffix.lower()
     if ext not in ALLOWED_EXT:
-        raise HTTPException(400, f"不支持的格式 {ext}，请用 mp3/wav/m4a/flac/ogg")
+        raise HTTPException(
+            400, f"不支持的格式 {ext}，音频请用 mp3/wav/m4a/flac/ogg/aac，"
+                 "视频请用 mp4/mov/mkv/webm/avi")
+    is_video_ext = ext in VIDEO_EXT
+    max_bytes = MAX_VIDEO_BYTES if is_video_ext else MAX_AUDIO_BYTES
     job_id = uuid.uuid4().hex[:12]
     safe_name = re.sub(r"[^\w.-]", "_", Path(file.filename).name, flags=re.UNICODE) or f"song{ext}"
     dest = UPLOADS / f"{job_id}-{safe_name}"
@@ -547,17 +648,25 @@ async def upload(request: Request, file: UploadFile = File(...),
     with dest.open("wb") as f:
         while chunk := await file.read(1 << 20):
             size += len(chunk)
-            if size > MAX_BYTES:
+            if size > max_bytes:
                 f.close()
                 dest.unlink(missing_ok=True)
-                raise HTTPException(400, "文件超过 40MB")
+                raise HTTPException(
+                    400, "视频文件超过 100MB" if is_video_ext else "音频文件超过 40MB")
             f.write(chunk)
+    is_video = False
+    if is_video_ext:
+        has_audio, has_video = probe_streams(dest)
+        if not has_audio:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(400, "这个视频没有声音轨，没法分离，请换一个带声音的视频")
+        is_video = has_video  # 只有声音轨的容器按音频处理，不回填
     dur = probe_duration(dest)
     factor, base_sec = ESTIMATE_FACTOR[model]
     with jobs_lock:
         jobs[job_id] = {
             "status": "queued", "created": time.time(), "name": safe_name,
-            "duration": dur, "src": str(dest), "model": model,
+            "duration": dur, "src": str(dest), "model": model, "is_video": is_video,
             "estimate": int(dur * factor + base_sec) if dur else None,
         }
     save_jobs()
@@ -573,12 +682,19 @@ def list_jobs():
         for jid, j in jobs.items():
             if now - j["created"] > KEEP_SEC and j["status"] not in ("queued", "processing"):
                 continue
-            items.append({
+            item = {
                 "job_id": jid, "name": j.get("name"), "status": j["status"],
                 "created": j["created"], "elapsed": j.get("elapsed"),
                 "estimate": j.get("estimate"), "error": j.get("error"),
                 "model": j.get("model", "demucs"),
-            })
+            }
+            if j.get("is_video"):
+                item["is_video"] = True
+            if j.get("video_files"):
+                item["video_files"] = j["video_files"]
+            if j.get("video_error"):
+                item["video_error"] = j["video_error"]
+            items.append(item)
     items.sort(key=lambda x: x["created"], reverse=True)
     return {"jobs": items}
 
@@ -592,8 +708,14 @@ def status(job_id: str):
            "model": job.get("model", "demucs")}
     if job["status"] == "processing" and "started" in job:
         out["elapsed_so_far"] = round(time.time() - job["started"], 1)
+    if job.get("is_video"):
+        out["is_video"] = True
     if job["status"] == "done":
         out["elapsed"] = job.get("elapsed")
+        if job.get("video_files"):
+            out["video_files"] = job["video_files"]
+        if job.get("video_error"):
+            out["video_error"] = job["video_error"]
     if job["status"] == "error":
         out["error"] = job.get("error")
     return JSONResponse(out)
@@ -601,7 +723,8 @@ def status(job_id: str):
 
 @app.get(P + "/api/file/{job_id}/{name}")
 def get_file(job_id: str, name: str, request: Request):
-    if name not in {"vocals.mp3", "vocals.wav", "no_vocals.mp3", "no_vocals.wav"}:
+    if name not in {"vocals.mp3", "vocals.wav", "no_vocals.mp3", "no_vocals.wav",
+                    "vocals.mp4", "no_vocals.mp4"}:
         raise HTTPException(404, "文件不存在")
     path = RESULTS / job_id / name
     if not path.exists():
@@ -609,7 +732,8 @@ def get_file(job_id: str, name: str, request: Request):
     dl = request.query_params.get("dl")
     job = jobs.get(job_id, {})
     base = Path(job.get("name", "song")).stem
-    label = "人声" if name.startswith("vocals") else "伴奏"
+    label = ("人声" if name.startswith("vocals") else "伴奏") + \
+        ("视频" if name.endswith(".mp4") else "")
     filename = f"{base}-{label}{Path(name).suffix}"
     return FileResponse(path, filename=filename if dl else None,
                         media_type="application/octet-stream" if dl else None)
