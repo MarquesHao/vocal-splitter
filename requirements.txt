@@ -1,5 +1,6 @@
 demucs>=4.0
 numpy
 fastapi
+starlette>=1.11.2
 uvicorn[standard]
-python-multipart>=0.0.36
+python-multipart>=0.0.37
