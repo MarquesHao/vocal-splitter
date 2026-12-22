@@ -620,7 +620,7 @@ def index():
 
 @app.post(P + "/api/upload")
 async def upload(request: Request, file: UploadFile = File(...),
-                 model: str = Form("demucs")):
+                 model: str = Form("demucs"), hidden: str = Form("")):
     if model not in MODELS:
         model = "demucs"
     now = time.time()
@@ -668,6 +668,8 @@ async def upload(request: Request, file: UploadFile = File(...),
             "status": "queued", "created": time.time(), "name": safe_name,
             "duration": dur, "src": str(dest), "model": model, "is_video": is_video,
             "estimate": int(dur * factor + base_sec) if dur else None,
+            # 巡检等内部测试任务：不出现在 /api/jobs 历史里，仍可按 job_id 查状态
+            "hidden": hidden.strip().lower() in ("1", "true", "yes"),
         }
     save_jobs()
     threading.Thread(target=run_job, args=(job_id, dest), daemon=True).start()
@@ -680,6 +682,8 @@ def list_jobs():
     with jobs_lock:
         items = []
         for jid, j in jobs.items():
+            if j.get("hidden"):
+                continue
             if now - j["created"] > KEEP_SEC and j["status"] not in ("queued", "processing"):
                 continue
             item = {
